@@ -44,21 +44,48 @@ User flow: copy file to target PC → double-click → click "Yes" on UAC → wa
 
 1. **Self-elevate.** Detect non-admin, relaunch via `powershell Start-Process -Verb RunAs`, exit original.
 2. **Start transcript log** at `%TEMP%\claude-ssh-setup.log` so failures are debuggable.
-3. **Install Node.js LTS** (required by Claude Code — needs Node 18+, install Node 20 LTS):
-   - Download `node-v20.x.x-x64.msi` from `https://nodejs.org/dist/latest-v20.x/` via `Invoke-WebRequest`
+3. **Network smoke test.** `Test-NetConnection nodejs.org -Port 443 -InformationLevel Quiet` and the same for `github.com`. If either fails, write the error, pause, exit non-zero — better to fail loud and early than half-install.
+4. **Install Node.js LTS** (Claude Code requires Node 18+; we install **Node 22 LTS** — Node 20 hit EOL 2026-04-30, Node 22 is Maintenance LTS until 2027-04-30 and the safest current target for LTSC IoT):
+   - Resolve exact filename via `https://nodejs.org/dist/index.json` (avoid hardcoded version drift), then download `node-v22.x.x-x64.msi` from `https://nodejs.org/dist/latest-v22.x/` via `Invoke-WebRequest`
    - Install silently: `msiexec /i node.msi /qn /norestart`
-   - Refresh `PATH` in the current process so `npm` is callable without restart (read `HKLM\...\Environment` + `HKCU\...\Environment` and rebuild `$env:PATH`)
-4. **Install Claude Code globally:** `npm install -g @anthropic-ai/claude-code`
-5. **Enable OpenSSH Server** with two-tier fallback:
-   - **Tier 1 (preferred):** `Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0`
-   - **Tier 2 (LTSC IoT fallback if FoD fails):** Download Win32-OpenSSH portable from `https://github.com/PowerShell/Win32-OpenSSH/releases/latest`, extract to `C:\Program Files\OpenSSH`, run bundled `install-sshd.ps1`
-6. **Configure sshd:**
+   - Refresh `PATH` in the current process and persist cleanly with dedup + `WM_SETTINGCHANGE` broadcast:
+     ```powershell
+     function Refresh-Path {
+       $m = [Environment]::GetEnvironmentVariable('Path','Machine')
+       $u = [Environment]::GetEnvironmentVariable('Path','User')
+       $env:PATH = (($m, $u) -join ';')
+     }
+     function Add-ToMachinePath([string]$Dir) {
+       $cur = [Environment]::GetEnvironmentVariable('Path','Machine')
+       $parts = $cur -split ';' | Where-Object { $_ -and ($_ -ne $Dir) }
+       $new = (($parts + $Dir) -join ';')
+       if ($new -ne $cur) {
+         [Environment]::SetEnvironmentVariable('Path', $new, 'Machine')
+         $sig = '[DllImport("user32.dll", SetLastError=true, CharSet=CharSet.Auto)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);'
+         $type = Add-Type -MemberDefinition $sig -Name NativeMethods -Namespace Win32 -PassThru
+         [UIntPtr]$out = [UIntPtr]::Zero
+         [void]$type::SendMessageTimeout([IntPtr]0xffff, 0x1A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$out)
+       }
+       Refresh-Path
+     }
+     ```
+     Call `Add-ToMachinePath 'C:\Program Files\nodejs\'` after the MSI completes (safety net in case the MSI's own PATH edit didn't take), then `Refresh-Path` so `npm` is callable in the current process.
+5. **Install Claude Code globally:** `npm install -g @anthropic-ai/claude-code` (always — npm upgrades cleanly, so re-runs are safe and we always end on the current version).
+6. **Enable OpenSSH Server** with verified two-tier fallback. The trigger for fallback is **outcome verification**, not exit code alone — LTSC IoT has been observed to report capability install success while leaving the `sshd` service unregistered.
+   - **Tier 1 (preferred):** `Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0`, wrapped in `try/catch`. Then re-query state. Fall through to Tier 2 if any of:
+     - The call threw.
+     - `Get-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0` doesn't report `State : Installed`.
+     - `Get-Service sshd -ErrorAction SilentlyContinue` returns `$null`.
+
+     Known LTSC failure codes to log for diagnostics: `0x800f0954` (WSUS-managed update channel), `0x800f081f` (source files missing), `0x800f0950`, `0x80073701`.
+   - **Tier 2 (LTSC IoT fallback):** Fetch the `OpenSSH-Win64.zip` asset via `https://api.github.com/repos/PowerShell/Win32-OpenSSH/releases/latest` (parse JSON, match `assets[].browser_download_url` ending in `OpenSSH-Win64.zip`). `Expand-Archive` to `C:\Program Files\OpenSSH`. Run `& 'C:\Program Files\OpenSSH\install-sshd.ps1'`. Verify `Get-Service sshd` exists before proceeding.
+7. **Configure sshd:**
    - `Set-Service -Name sshd -StartupType Automatic`
    - `Start-Service sshd`
    - `Set-Service -Name ssh-agent -StartupType Automatic; Start-Service ssh-agent`
    - Set default shell to PowerShell via registry: `HKLM:\SOFTWARE\OpenSSH\DefaultShell = C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`
-7. **Open firewall port 22:** `New-NetFirewallRule -Name sshd -DisplayName "OpenSSH Server (sshd)" -Service sshd -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22` (idempotent — check existing rule first)
-8. **Install hidden-launch helper (`runh.ps1`):**
+8. **Open firewall port 22:** `New-NetFirewallRule -Name sshd -DisplayName "OpenSSH Server (sshd)" -Service sshd -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22` (idempotent — check existing rule first)
+9. **Install hidden-launch helper (`runh.ps1`):**
    - Create directory `C:\Program Files\ClaudeKit\`
    - Write `runh.ps1` to that directory. Contents (final form):
      ```powershell
@@ -67,39 +94,44 @@ User flow: copy file to target PC → double-click → click "Yes" on UAC → wa
      #                  runh "C:\path\to\app.exe" arg1 arg2
      param([Parameter(Mandatory, ValueFromRemainingArguments)] [string[]] $Cmd)
      $exe  = $Cmd[0]
-     $args = if ($Cmd.Length -gt 1) { $Cmd[1..($Cmd.Length-1)] } else { @() }
-     Start-Process -FilePath $exe -ArgumentList $args -WindowStyle Hidden -PassThru |
-         Select-Object Id, ProcessName, StartTime
+     $rest = if ($Cmd.Length -gt 1) { $Cmd[1..($Cmd.Length-1)] } else { @() }
+     $sp = @{ FilePath = $exe; WindowStyle = 'Hidden'; PassThru = $true }
+     if ($rest.Count -gt 0) { $sp.ArgumentList = $rest }
+     Start-Process @sp | Select-Object Id, ProcessName, StartTime
      ```
-   - Add `C:\Program Files\ClaudeKit\` to system `PATH` (so `runh` works in any SSH session)
+     (Renamed `$args` → `$rest` so we don't shadow PowerShell's automatic `$args`; only set `ArgumentList` when there are args, since `Start-Process` throws on an empty array in some Windows PowerShell builds.)
+   - Add `C:\Program Files\ClaudeKit\` to system `PATH` via `Add-ToMachinePath` (defined in Step 4) so `runh` works in any SSH session
    - Write a tiny `runh.cmd` shim in the same dir so it can be called without `.ps1`:
      ```
      @powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0runh.ps1" %*
      ```
    - **Important caveat to document in the script's summary output:** GUI apps launched from an SSH session run in session 0 and *cannot interact with the physical desktop* anyway. If you ever need to drive the physical HMI desktop (e.g., touch the live TubePro window) you'll need PsExec with `-s -i <session>` — that's a separate tool, out of scope here. The `runh` helper is for launching detached background processes (services, daemons, watchers) without tying up your SSH shell.
 
-9. **Verify and print a summary:**
-   - `node --version`, `npm --version`, `claude --version`
-   - `Get-Service sshd, ssh-agent | Format-Table`
-   - The machine's LAN IP (`Get-NetIPAddress -AddressFamily IPv4`)
-   - Sample connect command: `ssh <user>@<ip>`
-   - Reminder: open a new terminal and run `claude` to do the OAuth flow
-   - Note that `runh <cmd>` is now available in any SSH session for hidden background launches
-10. **`pause`** at the end so the user can read the summary before the window closes.
+10. **Verify and print a summary:**
+    - `node --version`, `npm --version`, `claude --version`
+    - `Get-Service sshd, ssh-agent | Format-Table`
+    - The machine's LAN IP (`Get-NetIPAddress -AddressFamily IPv4`)
+    - Sample connect command: `ssh <user>@<ip>`
+    - Reminder: open a new terminal and run `claude` to do the OAuth flow
+    - Note that `runh <cmd>` is now available in any SSH session for hidden background launches
+    - **Password-set check:** parse `net user $env:USERNAME | Select-String 'Password required'`. If "No", print a loud warning that **OpenSSH password auth refuses blank-password accounts** — the user must either run `net user $env:USERNAME *` to set one or drop an `~/.ssh/authorized_keys` for key-based auth. (LTSC IoT boxes commonly ship with autologin + blank password.)
+11. **`pause`** at the end so the user can read the summary before the window closes.
 
 ## Idempotency
 
 Re-running the script must be safe:
-- Skip Node install if `node --version` returns ≥ 18
-- Skip Claude Code install if `npm list -g @anthropic-ai/claude-code` finds it (or just `npm install -g` again — it upgrades)
-- Skip FoD install if `Get-WindowsCapability` shows OpenSSH.Server already `Installed`
-- Skip firewall rule creation if `Get-NetFirewallRule -Name sshd` exists
+- Skip Node install if `node --version` returns **≥ 22** (previously `≥ 18` — would have left an EOL Node 20 in place on a re-run).
+- Always run `npm install -g @anthropic-ai/claude-code` — npm upgrades cleanly and the call is cheap; simpler than parsing `npm list -g --json`.
+- Skip Tier 1 attempt if `Get-WindowsCapability` already shows `OpenSSH.Server` as `Installed` **and** `Get-Service sshd` exists. Otherwise run Tier 1 and verify the outcome (Step 6); fall through to Tier 2 on any failure mode.
+- Skip firewall rule creation if `Get-NetFirewallRule -Name sshd -ErrorAction SilentlyContinue` returns a rule.
+- Always overwrite `C:\Program Files\ClaudeKit\runh.ps1` and `runh.cmd` — cheap, and ensures bug fixes to the helper actually ship on re-run.
+- PATH appends use `Add-ToMachinePath` (Step 4), which dedups before writing, so re-runs don't grow PATH.
 
 ## Edge Cases to Handle
 
 - **`Add-WindowsCapability` returns "0x800f0954"** (WSUS misconfig on locked-down LTSC) → trigger Tier 2 fallback automatically.
 - **Node MSI URL 404** (Node version bumps) → script resolves latest via `https://nodejs.org/dist/index.json` rather than hardcoding a version.
-- **`npm install -g` PATH issue** — global npm dir is `%APPDATA%\npm`, which the Node MSI adds to user PATH. Script appends it to system PATH if missing so it's available in SSH sessions too.
+- **`npm install -g` PATH issue** — npm's global dir is `%APPDATA%\npm` (per-user). The Node MSI adds it to user PATH, so SSH sessions logging in as the same user pick it up automatically. If a sysadmin SSHes in as a different account, they'll need `npm config get prefix` to find binaries, or we'd have to install Claude Code to a machine-wide location via `npm config set prefix 'C:\Program Files\npm-global'` first — out of scope for this build but worth noting.
 - **Network proxy** — out of scope per user's "full internet" answer; documented as a future flag.
 
 ## Files to Be Created (on your current machine, ready to copy)
@@ -115,7 +147,7 @@ After running on the target PC:
 
 1. **Local checks** (run on the target PC):
    ```
-   node --version          → v20.x.x
+   node --version          → v22.x.x
    npm --version           → 10.x.x
    claude --version        → prints version
    Get-Service sshd        → Status: Running
